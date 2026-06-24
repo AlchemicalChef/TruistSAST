@@ -1,0 +1,199 @@
+# SAST toolkit configuration.
+# Edit this file to enable/disable scanners, tune severity gating, and scope the scan.
+# Every value here is overridable by an environment variable of the same name uppercased
+# and prefixed with SAST_ (e.g. SAST_FAIL_ON=critical).
+
+# ---------------------------------------------------------------------------
+# Scan scope
+# ---------------------------------------------------------------------------
+# target_paths: directories/files scanned in "full" scope. Defaults to repo root.
+target_paths:
+  - "."
+
+# Paths excluded from every scanner (globs, relative to repo root).
+exclude_paths:
+  - "node_modules/**"
+  - ".git/**"
+  - "reports/**"
+  - "**/*.min.js"
+  - "**/vendor/**"
+  - "**/third_party/**"
+  - "sast/fixtures/**"   # the intentionally-vulnerable test fixtures; remove to self-test the gate
+
+# ---------------------------------------------------------------------------
+# Scanner toggles. A scanner only runs if enabled AND its binary is present.
+# ---------------------------------------------------------------------------
+scanners:
+  semgrep:
+    enabled: true
+    # Semgrep registry rulesets. p/secrets + p/security-audit + OWASP + per-language.
+    configs:
+      - "p/default"
+      - "p/security-audit"
+      - "p/secrets"
+      - "p/owasp-top-ten"
+      - "p/c"
+      - "p/python"
+      - "p/javascript"
+      - "p/typescript"
+  gitleaks:
+    enabled: true            # secrets, git-history aware
+  cppcheck:
+    enabled: true            # C/C++ memory leaks, buffer overflow, uninit, UAF
+    enable: "all"
+  clang_tidy:
+    enabled: true            # C/C++ deeper static analysis (clang-analyzer/bugprone/cert)
+    checks: "clang-analyzer-*,bugprone-*,cert-*,-clang-analyzer-alpha*"
+  flawfinder:
+    enabled: true            # C/C++ dangerous-function (CWE-120 buffer overflow) heuristics
+    min_level: 1
+  bandit:
+    enabled: true            # Python SAST
+  trivy:
+    enabled: true            # dependency CVEs + IaC misconfig (npm/pip/etc.)
+    scanners: "vuln,secret,misconfig"
+
+# ---------------------------------------------------------------------------
+# Severity gating (consumed by gate.py)
+# ---------------------------------------------------------------------------
+# Pipeline fails if any CONFIRMED finding has severity >= fail_on.
+# Order: info < low < medium < high < critical
+fail_on: "high"
+
+# Gate scope vs the baseline: "all" blocks on any qualifying finding; "introduced" blocks only on
+# findings NEW since the baseline (common policy: don't fail an MR for pre-existing debt).
+block_on: "all"
+
+# Treat a deterministic scanner's high/critical as a non-suppressible floor:
+# Claude may add reasoning/remediation and suppress-with-reason, but a scanner
+# high/critical that Claude marks false-positive still appears in the gate as
+# "needs human review" rather than vanishing.
+scanner_severity_floor: true
+
+# Max findings Claude triages per run (cost guard). Excess are reported untriaged
+# with status "deferred" and logged — never silently dropped.
+max_triaged_findings: 200
+
+# ---------------------------------------------------------------------------
+# Cheap-then-expensive triage cascade (technique from Theori RoboDuck).
+# A small/fast model pre-scores every finding; only the top slice gets the
+# expensive per-finding Opus verification. The rest are reported "deferred".
+# ---------------------------------------------------------------------------
+prefilter:
+  enabled: true
+  model: "sonnet"             # the prescreener runs on Sonnet (mid-tier): stronger judgment than Haiku
+                              # at the escalation gate, still one cheap batch call vs the Opus per-finding pass
+  keep_fraction: 0.5          # escalate at most this fraction of findings to deep triage
+  min_score: 0.15             # ...and only those scoring >= this (0-1 likely-true-positive)
+  always_keep_severity: "high"  # never pre-filter out a scanner high/critical (severity floor)
+
+# ---------------------------------------------------------------------------
+# LLM static-analysis pass: read the diff and propose vulns the scanners missed
+# (Theori found LLM static analysis catches bugs traditional tools don't).
+# ---------------------------------------------------------------------------
+semantic_analysis:
+  enabled: true
+  max_changed_files: 60       # cap the diff the semantic-analyzer reads (cost/context guard)
+
+# ---------------------------------------------------------------------------
+# Model-diverse verification panel (Theori ran multiple models in parallel).
+# High-severity confirmations get a second opinion from a different model;
+# disagreement demotes the finding to needs_review rather than confirmed.
+# ---------------------------------------------------------------------------
+verification:
+  panel_min_severity: "high"
+  second_opinion_model: "sonnet"   # a Bedrock Claude model distinct from the primary
+  agreement_required: true
+
+# ---------------------------------------------------------------------------
+# Cross-run baseline + waivers (suppression memory). Only NEW findings get triaged;
+# prior verdicts are carried forward; waived findings never block.
+# ---------------------------------------------------------------------------
+baseline:
+  enabled: true
+  path: "sast/baseline.json"       # committed; updated on the default branch / scheduled run
+  waivers_path: "sast/waivers.yml"
+  # Update the baseline only on trusted runs (default branch / scheduled), never on MRs.
+  # Set SAST_UPDATE_BASELINE=1 (or pass --update-baseline) in that pipeline.
+
+# ---------------------------------------------------------------------------
+# Variant analysis: when a finding is confirmed, derive a Semgrep rule for the bug PATTERN
+# and sweep the whole repo for sibling instances scanners didn't flag (Project Zero technique).
+# ---------------------------------------------------------------------------
+variant_analysis:
+  enabled: true
+  min_severity: "high"             # only seed variant hunts from findings this severe or worse
+  max_variants_per_finding: 20     # cap siblings verified per seed (noise/cost guard)
+  max_total: 60                    # cap variant candidates across the whole run
+  keep_generated_rules: true       # save generated rules to reports/generated-rules/
+
+# ---------------------------------------------------------------------------
+# Deterministic-oracle validation (the #1 FP reducer across AIxCC: LLM proposes,
+# the oracle disposes). For buildable targets, the pov-validator compiles with
+# sanitizers and tries to trigger the bug; a finding is "oracle validated" only
+# on a real sanitizer trip / crash / failing test.
+# ---------------------------------------------------------------------------
+oracle:
+  enabled: true
+  min_severity: "high"        # only attempt validation for findings this severe or worse
+  require_for_block: false    # if true, the gate blocks ONLY on oracle-validated findings
+  timeout_seconds: 120
+
+# How the scanned repo builds — the pov-validator uses this to compile with sanitizers.
+# Leave `command` empty to use the single-file `language_build` fallback for self-contained PoCs.
+build:
+  command: ""                 # e.g. "cmake -B build -DCMAKE_C_FLAGS='-fsanitize=address,undefined -g' && cmake --build build"
+  sanitizers: "address,undefined"
+  language_build:             # quick single-file compile for self-contained PoCs (no project build)
+    c: "clang -fsanitize=address,undefined -fno-omit-frame-pointer -g {src} -o {out}"
+    cpp: "clang++ -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer -g {src} -o {out}"
+
+# ---------------------------------------------------------------------------
+# Bedrock model ids used by sast/triage.py (the direct-Bedrock triage engine).
+# These are Bedrock inference-profile ids — verify they're enabled in your region:
+#   aws bedrock list-inference-profiles --region $AWS_REGION
+# Each is overridable by an env var (shown), so the CI pipeline can set them centrally.
+# ---------------------------------------------------------------------------
+models:
+  primary: "us.anthropic.claude-opus-4-8"          # SAST_PRIMARY_MODEL — deep verify, semantic, oracle
+  prescreen: "us.anthropic.claude-sonnet-4-6"      # SAST_PRESCREEN_MODEL — cheap pre-score gate
+  second_opinion: "us.anthropic.claude-sonnet-4-6" # SAST_SECOND_OPINION_MODEL — model-diverse panel
+
+# ---------------------------------------------------------------------------
+# Bedrock resilience: exponential backoff on throttling/timeouts, and a content-addressed
+# response cache so identical LLM calls (pipeline retries, unchanged code) are free.
+# One finding's terminal LLM failure degrades that finding to deferred — it never aborts the run.
+# ---------------------------------------------------------------------------
+bedrock:
+  max_retries: 4
+  base_delay: 2.0          # seconds; backoff = min(max_delay, base_delay * 2**attempt) + jitter
+  max_delay: 30.0
+  cache:
+    enabled: true
+    # Exact-content cache keyed on (prompt, model, analyzed-file hash). Persist across pipelines
+    # by adding this path to the GitLab `cache:` stanza. Stale-safe: any content change misses.
+    path: ".sast-cache/llm-cache.json"
+
+# ---------------------------------------------------------------------------
+# Symbolic-execution oracle tier (angr) — OPT-IN, narrow, last-resort.
+# Fires only for C/C++ memory_safety findings the cheaper oracle could NOT trigger
+# (method=static_only): angr does directed symbolic execution to solve for a triggering input.
+# Heavy + slow + prone to state explosion — off by default; requires `pip install angr` in the image.
+# ---------------------------------------------------------------------------
+symbolic:
+  enabled: false
+  min_severity: "high"
+  max_targets: 3           # cap findings that get symbolic execution per run (very expensive)
+  timeout_seconds: 600
+
+# ---------------------------------------------------------------------------
+# Self-improvement feedback. Deterministic cross-finding signals always run (oracle↔verifier
+# disagreement, coverage gaps, prescreen miscalibration, panel-disagreement rate, diagnostic
+# clusters). The optional retrospective agent consolidates those + the oracle's `gaps` into a
+# prioritized list of concrete prompt/rule/config changes. Output: reports/improvements.json.
+# ---------------------------------------------------------------------------
+gap_analysis:
+  min_cluster: 2           # N repeats of a diagnostic type before it's flagged as an improvement
+improvement_review:
+  enabled: true
+  model: "sonnet"          # one cheap call over the run digest; SAST_IMPROVEMENT_MODEL overrides

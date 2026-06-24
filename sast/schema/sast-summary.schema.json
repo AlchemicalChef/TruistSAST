@@ -1,0 +1,278 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://truist.internal/sast/sast-summary.schema.json",
+  "title": "SAST Summary Report",
+  "description": "Machine-readable summary of a hybrid (scanners + LLM static analysis + Claude triage + deterministic-oracle validation) SAST run. This is the stable contract that downstream agents consume. The canonical full detail lives in the companion SARIF 2.1.0 file; this summary is the compact, triaged, decision-ready view.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "scan", "totals", "findings"],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.4.0",
+      "description": "Version of this summary contract. 1.4.0 adds a self-improvement channel: per-oracle `gaps` and a run-level `improvements` array — where the agents/config fell short and concrete suggestions to fix them, distinct from both findings and operational diagnostics."
+    },
+    "scan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scope", "commit", "started_at", "tools"],
+      "properties": {
+        "scope": { "type": "string", "enum": ["diff", "full"] },
+        "repository": { "type": ["string", "null"] },
+        "branch": { "type": ["string", "null"] },
+        "merge_request": { "type": ["string", "null"] },
+        "commit": { "type": "string" },
+        "base_commit": { "type": ["string", "null"] },
+        "started_at": { "type": "string", "format": "date-time" },
+        "completed_at": { "type": ["string", "null"], "format": "date-time" },
+        "triage_model": { "type": ["string", "null"] },
+        "prefilter_model": { "type": ["string", "null"] },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name"],
+            "properties": {
+              "name": { "type": "string" },
+              "version": { "type": ["string", "null"] },
+              "status": { "type": "string", "enum": ["ran", "skipped", "disabled", "error"] }
+            }
+          }
+        }
+      }
+    },
+    "totals": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["by_severity", "by_status"],
+      "properties": {
+        "raw_findings": { "type": "integer", "minimum": 0 },
+        "oracle_validated": { "type": "integer", "minimum": 0, "description": "Findings confirmed by a deterministic oracle (sanitizer trip / crash / failing test)." },
+        "by_severity": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "critical": { "type": "integer", "minimum": 0 },
+            "high": { "type": "integer", "minimum": 0 },
+            "medium": { "type": "integer", "minimum": 0 },
+            "low": { "type": "integer", "minimum": 0 },
+            "info": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "by_status": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "confirmed": { "type": "integer", "minimum": 0 },
+            "suppressed": { "type": "integer", "minimum": 0 },
+            "new": { "type": "integer", "minimum": 0 },
+            "needs_review": { "type": "integer", "minimum": 0 },
+            "deferred": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "by_baseline": {
+          "type": "object", "additionalProperties": false,
+          "description": "Cross-run split: introduced (new since baseline), preexisting, waived.",
+          "properties": {
+            "introduced": { "type": "integer", "minimum": 0 },
+            "preexisting": { "type": "integer", "minimum": 0 },
+            "waived": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    },
+    "gate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "fail_on": { "type": "string", "enum": ["info", "low", "medium", "high", "critical"] },
+        "require_oracle_for_block": { "type": "boolean" },
+        "block_on": { "type": "string", "enum": ["all", "introduced"], "description": "all = block on any qualifying finding; introduced = only on findings new since the baseline." },
+        "passed": { "type": "boolean" },
+        "blocking_finding_ids": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "diagnostics": {
+      "type": "array",
+      "description": "Operational problems the engine or an agent hit during the run — NOT security findings. The signal for iterating on the harness/config/environment (e.g. a broken build, a missing tool, an unparseable model response, an LLM call that failed after retries).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["stage", "type", "detail"],
+        "properties": {
+          "stage": { "type": "string", "enum": ["scan", "prescreen", "semantic", "verify", "panel", "oracle", "symbolic", "variant", "synthesis", "llm"] },
+          "type": { "type": "string", "description": "Short machine code, e.g. agent_call_failed, unparseable_response, scanner_error, build_failed, tool_missing, timeout." },
+          "detail": { "type": "string" },
+          "finding_id": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "improvements": {
+      "type": "array",
+      "description": "Where the agents/scanners/config systematically fell short this run, with concrete suggested fixes. This is the self-improvement feedback loop — review it to iterate on the prompts, rules, and configuration.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["target", "gap", "suggestion", "source"],
+        "properties": {
+          "target": {
+            "type": "string",
+            "enum": ["prescreener", "vuln_triager", "memory_safety_auditor", "secret_validator", "semantic_analyzer", "pov_validator", "symbolic_validator", "scanners", "config", "build", "panel"],
+            "description": "Which agent / component the suggestion is about."
+          },
+          "gap": { "type": "string", "description": "The observed shortfall." },
+          "suggestion": { "type": "string", "description": "Concrete change to make." },
+          "evidence": { "type": "array", "items": { "type": "string" }, "description": "Finding ids / counts supporting the gap." },
+          "priority": { "type": "string", "enum": ["low", "medium", "high"] },
+          "source": { "type": "string", "enum": ["engine", "oracle", "review"], "description": "engine = deterministic cross-finding signal; oracle = flagged by a validator; review = the retrospective agent." }
+        }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/finding" }
+    }
+  },
+  "$defs": {
+    "finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "tool", "rule_id", "severity", "status", "location"],
+      "properties": {
+        "id": { "type": "string", "description": "Stable cluster id (location-sensitive)." },
+        "fingerprint": { "type": ["string", "null"], "description": "Line-insensitive id used to match this finding across runs (file + primary CWE/category + normalized code)." },
+        "baseline_status": {
+          "type": ["string", "null"],
+          "enum": ["introduced", "preexisting", "waived", null],
+          "description": "introduced = new since the baseline; preexisting = carried verdict from the baseline; waived = matched an unexpired waiver."
+        },
+        "variant_of": { "type": ["string", "null"], "description": "If found by variant analysis, the id of the confirmed finding whose pattern seeded it." },
+        "waiver": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "reason": { "type": ["string", "null"] },
+            "approver": { "type": ["string", "null"] },
+            "expires": { "type": ["string", "null"] }
+          }
+        },
+        "tool": { "type": "string", "description": "Primary scanner, comma-joined if clustered, or 'claude' for net-new." },
+        "corroborating_tools": {
+          "type": "array", "items": { "type": "string" },
+          "description": "All tools that independently flagged this cluster — a multi-source agreement signal."
+        },
+        "rule_id": { "type": "string" },
+        "title": { "type": "string" },
+        "cwe": { "type": "array", "items": { "type": "string", "pattern": "^CWE-[0-9]+$" } },
+        "category": {
+          "type": "string",
+          "enum": ["secret", "memory_safety", "injection", "crypto", "deserialization", "path_traversal", "dependency", "misconfig", "auth", "other"]
+        },
+        "severity": { "type": "string", "enum": ["info", "low", "medium", "high", "critical"] },
+        "status": {
+          "type": "string",
+          "enum": ["confirmed", "suppressed", "new", "needs_review", "deferred"],
+          "description": "confirmed=true positive; suppressed=false positive (reason required); new=LLM-found, no scanner; needs_review=scanner high/critical the LLM suppressed OR a panel disagreement; deferred=below the pre-filter / over budget, not deep-triaged."
+        },
+        "prescore": {
+          "type": ["number", "null"], "minimum": 0, "maximum": 1,
+          "description": "Cheap pre-filter likelihood (small/fast model) used to decide escalation to deep triage."
+        },
+        "confidence_score": {
+          "type": ["number", "null"], "minimum": 0, "maximum": 1,
+          "description": "Final weighted confidence = f(tool corroboration, LLM panel agreement, oracle result)."
+        },
+        "location": {
+          "type": "object", "additionalProperties": false,
+          "required": ["file"],
+          "properties": {
+            "file": { "type": "string" },
+            "start_line": { "type": ["integer", "null"], "minimum": 1 },
+            "end_line": { "type": ["integer", "null"], "minimum": 1 },
+            "snippet": { "type": ["string", "null"] }
+          }
+        },
+        "claude_verdict": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["is_true_positive", "confidence", "reasoning"],
+          "properties": {
+            "is_true_positive": { "type": "boolean" },
+            "confidence": { "type": "string", "enum": ["low", "medium", "high"] },
+            "reasoning": { "type": "string", "description": "Required for every verdict; for a suppression, why it is NOT exploitable here." },
+            "remediation": { "type": ["string", "null"] },
+            "exploitability": { "type": ["string", "null"] },
+            "reachability": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "description": "Explicit source->sink reasoning. The single biggest FP reducer per the AIxCC writeups.",
+              "properties": {
+                "reachable": { "type": ["boolean", "null"] },
+                "entry_point": { "type": ["string", "null"], "description": "Where attacker-controlled data enters (handler, main, harness, API)." },
+                "source": { "type": ["string", "null"], "description": "The untrusted source (param, argv, file, network)." },
+                "sink": { "type": ["string", "null"], "description": "The dangerous operation the rule flagged." },
+                "path_summary": { "type": ["string", "null"], "description": "How data flows source->sink (or where it's blocked)." },
+                "input_constraints": { "type": ["string", "null"], "description": "What the input must satisfy to trigger." }
+              }
+            },
+            "votes": {
+              "type": ["array", "null"],
+              "description": "N-vote panel record for model-diverse verification.",
+              "items": {
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                  "model": { "type": "string" },
+                  "is_true_positive": { "type": "boolean" },
+                  "confidence": { "type": "string", "enum": ["low", "medium", "high"] }
+                }
+              }
+            }
+          }
+        },
+        "oracle": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "description": "Deterministic-oracle validation result. null if not attempted.",
+          "properties": {
+            "validated": { "type": "boolean", "description": "True only if a real sanitizer trip / crash / failing test was observed." },
+            "method": {
+              "type": "string",
+              "enum": ["sanitizer", "crash", "exploit", "test", "symbolic", "static_only", "not_attempted"],
+              "description": "How the finding was proven. symbolic = angr solved a triggering input; static_only = no runnable oracle available, reachability proof only."
+            },
+            "signal": { "type": ["string", "null"], "description": "e.g. 'AddressSanitizer: heap-buffer-overflow'." },
+            "command": { "type": ["string", "null"] },
+            "exit_code": { "type": ["integer", "null"] },
+            "notes": { "type": ["string", "null"] },
+            "diagnostics": {
+              "type": ["array", "null"],
+              "description": "Operational problems the oracle hit (why it could/couldn't prove the bug) — distinct from the verdict.",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["type", "detail"],
+                "properties": {
+                  "type": { "type": "string", "enum": ["build_failed", "tool_missing", "harness_compile_error", "timeout", "sink_not_found", "no_input_found", "environment_error", "angr_not_installed", "other"] },
+                  "detail": { "type": "string" }
+                }
+              }
+            },
+            "gaps": {
+              "type": ["array", "null"],
+              "description": "Where the oracle judged another agent/component fell short (e.g. the verifier over-confirmed, the finding location was imprecise, a scanner missed a nearby sink), with a suggested fix. Aggregated into the run-level `improvements`.",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["target", "gap", "suggestion"],
+                "properties": {
+                  "target": { "type": "string", "enum": ["prescreener", "vuln_triager", "memory_safety_auditor", "secret_validator", "semantic_analyzer", "scanners", "config", "build"] },
+                  "gap": { "type": "string" },
+                  "suggestion": { "type": "string" }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

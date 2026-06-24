@@ -1,0 +1,21 @@
+# SAST waivers — auditable, expiring suppressions. Committed to the repo and reviewed like code.
+# A finding matching an UNEXPIRED entry is marked `waived` (suppressed, never blocks the gate).
+# Expired entries are ignored, so the finding re-opens for triage automatically.
+#
+# Match by EITHER:
+#   - fingerprint:  the line-insensitive id from reports/sast-summary.json (most precise), OR
+#   - rule_id + path:  a rule across a path glob (broader; use sparingly).
+# Every entry MUST have a reason, an approver, and an expiry (no permanent waivers).
+#
+# Examples (delete these — they are illustrative):
+
+# - fingerprint: "a1b2c3d4e5f60718"
+#   reason: "False positive — input is validated upstream in middleware/auth.py:40."
+#   approver: "jane.doe@truist.com"
+#   expires: "2026-09-30"
+
+# - rule_id: "B105"
+#   path: "tests/**"
+#   reason: "Hardcoded test fixtures, not real credentials."
+#   approver: "appsec-team"
+#   expires: "2026-12-31"
