@@ -45,45 +45,14 @@ OFFLINE = os.environ.get("SAST_OFFLINE") == "1"
 RUNNABLE_CATEGORIES = {"memory_safety", "injection", "deserialization"}
 C_CPP_EXT = {".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx"}
 
-# Module state configured in main(): Bedrock resilience + content-addressed LLM cache.
-_BEDROCK_CFG: dict = {}
-_CACHE: dict = {}
-_CACHE_PATH = None
-
-# Operational diagnostics (NOT security findings) — surfaced so we can iterate on the harness.
-_DIAG: list = []
-
-
-def record_diag(stage, dtype, detail, finding_id=None):
-    _DIAG.append({"stage": stage, "type": dtype, "detail": str(detail)[:500], "finding_id": finding_id})
-
-
-# --------------------------------------------------------------------------- #
-# Bedrock client + tool-use loop
-# --------------------------------------------------------------------------- #
-def make_client():
-    if OFFLINE:
-        return None
-    from anthropic import AnthropicBedrock  # bedrock-runtime InvokeModel path
-    return AnthropicBedrock(aws_region=os.environ.get("AWS_REGION", "us-east-1"),
-                            max_retries=_BEDROCK_CFG.get("max_retries", 4))
-
-
-def cache_load(path):
-    global _CACHE, _CACHE_PATH
-    _CACHE_PATH = path
-    if path and Path(path).exists():
-        try:
-            _CACHE = json.loads(Path(path).read_text())
-        except (json.JSONDecodeError, OSError):
-            _CACHE = {}
-
-
-def cache_save():
-    if _CACHE_PATH:
-        p = Path(_CACHE_PATH)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(_CACHE))
+# Shared Bedrock engine (repo root): the LLM tool-use loop, retry, cache, and diagnostics live in
+# engine.py so sast/ and webassess/ use one core. make_client no longer checks OFFLINE — the caller
+# passes client=None to run offline. `_DIAG` is the shared (same object) diagnostics list.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import engine  # noqa: E402
+from engine import (as_bool, cache_load, cache_save, clamp, extract_json,  # noqa: E402,F401
+                    make_client, record_diag, run_agent, _DIAG)
+import patch  # noqa: E402  (RCA -> generate -> validate -> judge -> reflect patch pipeline)
 
 
 def _file_hash(f):
@@ -94,94 +63,7 @@ def _file_hash(f):
         return ""
 
 
-def _create_with_retry(client, kwargs):
-    """messages.create with exponential backoff + jitter on throttling/timeout/5xx."""
-    import random
-    import time
-
-    import anthropic
-    retryable = (anthropic.RateLimitError, anthropic.APIConnectionError,
-                 anthropic.APITimeoutError, anthropic.InternalServerError)
-    n = _BEDROCK_CFG.get("max_retries", 4)
-    base = _BEDROCK_CFG.get("base_delay", 2.0)
-    mx = _BEDROCK_CFG.get("max_delay", 30.0)
-    for attempt in range(n + 1):
-        try:
-            return client.messages.create(**kwargs)
-        except retryable:
-            if attempt == n:
-                raise
-        except anthropic.APIStatusError as e:
-            if attempt == n or getattr(e, "status_code", 0) not in (408, 409, 429, 500, 502, 503, 504, 529):
-                raise
-        time.sleep(min(mx, base * (2 ** attempt)) + random.uniform(0, 1))
-
-
-def _block_to_dict(b):
-    if b.type == "text":
-        return {"type": "text", "text": b.text}
-    if b.type == "tool_use":
-        return {"type": "tool_use", "id": b.id, "name": b.name, "input": b.input}
-    return None  # ignore thinking / other block types
-
-
-def run_agent(client, model, system, user, tools, tool_impls, max_tokens=8000, max_iters=14, cache_salt="", label=""):
-    """Manual tool-use loop with content-addressed caching + retry. Returns the model's final text
-    (which carries a ```json block). A terminal Bedrock failure degrades to '' (the finding becomes
-    deferred) — it never aborts the whole run."""
-    if client is None:  # offline smoke test
-        return ""
-    key = None
-    if _CACHE_PATH:
-        key = hashlib.sha256(f"{system}|{model}|{user}|{cache_salt}".encode()).hexdigest()
-        if key in _CACHE:
-            return _CACHE[key]
-    messages = [{"role": "user", "content": user}]
-    final = ""
-    try:
-        for _ in range(max_iters):
-            kwargs = {"model": model, "max_tokens": max_tokens, "system": system, "messages": messages}
-            if tools:  # omit entirely when empty — some endpoints reject tools=[]
-                kwargs["tools"] = tools
-            resp = _create_with_retry(client, kwargs)
-            final = "".join(b.text for b in resp.content if b.type == "text")
-            if resp.stop_reason != "tool_use":
-                break
-            messages.append({"role": "assistant",
-                             "content": [d for b in resp.content if (d := _block_to_dict(b))]})
-            results = []
-            for b in resp.content:
-                if b.type == "tool_use":
-                    try:
-                        out = tool_impls[b.name](**(b.input or {}))
-                        err = False
-                    except Exception as exc:  # surface tool errors to the model, don't crash
-                        out, err = f"tool error: {exc}", True
-                    results.append({"type": "tool_result", "tool_use_id": b.id,
-                                    "content": str(out)[:20000], "is_error": err})
-            messages.append({"role": "user", "content": results})
-    except Exception as exc:  # retries exhausted / unexpected — degrade this one finding
-        print(f"[triage] agent call failed after retries: {exc}", file=sys.stderr)
-        record_diag("llm", "agent_call_failed", f"{type(exc).__name__}: {exc}", label or None)
-        return ""
-    if key is not None:
-        _CACHE[key] = final
-    return final
-
-
-def extract_json(text):
-    """Pull the first fenced ```json block (or a bare top-level object/array) from model output."""
-    if not text:
-        return None
-    m = re.search(r"```json\s*(.*?)```", text, re.S)
-    blob = m.group(1) if m else text
-    # try the fenced/whole blob, then a greedy object, then a greedy array
-    for candidate in (blob, *re.findall(r"(\{.*\}|\[.*\])", blob, re.S)):
-        try:
-            return json.loads(candidate)
-        except (json.JSONDecodeError, TypeError):
-            continue
-    return None
+# make_client / run_agent / extract_json / _create_with_retry / cache live in engine.py (imported above).
 
 
 def _parse(txt, stage, fid=None):
@@ -197,7 +79,8 @@ def _parse(txt, stage, fid=None):
 # --------------------------------------------------------------------------- #
 def _safe(path: str) -> Path:
     p = (REPO_ROOT / path).resolve()
-    if not str(p).startswith(str(REPO_ROOT)):
+    # Real boundary check: str.startswith would let a sibling prefix (../repoX vs /repo) escape.
+    if p != REPO_ROOT and REPO_ROOT not in p.parents:
         raise ValueError(f"path escapes repo root: {path}")
     return p
 
@@ -355,12 +238,24 @@ def select_escalation(findings, cfg):
         return findings[:budget]
     ranked = sorted(findings, key=lambda f: (f.get("prescore") or 0), reverse=True)
     cap = min(budget, max(1, int(len(findings) * keep_frac)))
-    escalate, seen = [], set()
+    # Hard ceiling on the TOTAL escalated, including severity-floor findings: the floor branch used
+    # to bypass max_triaged_findings entirely, so a flood of high-sev findings could blow the budget.
+    hard_cap = cfg.get("max_escalated_findings", budget)
+    escalate, floor_dropped = [], 0
     for f in ranked:
-        keep = (sev_idx(f["severity"]) >= sev_idx(floor_sev)) or \
-               ((f.get("prescore") or 0) >= min_score and len(escalate) < cap)
-        if keep:
-            escalate.append(f); seen.add(f["id"])
+        floor = sev_idx(f["severity"]) >= sev_idx(floor_sev)
+        keep = floor or ((f.get("prescore") or 0) >= min_score and len(escalate) < cap)
+        if not keep:
+            continue
+        if len(escalate) >= hard_cap:
+            if floor:
+                floor_dropped += 1
+            continue
+        escalate.append(f)
+    if floor_dropped:
+        record_diag("prescreen", "escalation_cap_exceeded",
+                    f"{floor_dropped} severity-floor finding(s) exceeded max_escalated_findings={hard_cap} "
+                    "and were deferred; raise max_escalated_findings or triage in batches")
     return escalate
 
 
@@ -381,15 +276,30 @@ def semantic_analysis(client, model, cfg, base, head):
     out = _parse(txt, "semantic") or []
     cands = []
     for c in out if isinstance(out, list) else []:
-        loc = c.get("location", {})
-        c["id"] = stable_id("claude", c.get("rule_id", "llm"), loc.get("file"), loc.get("start_line"))
-        c["tool"] = "claude"
-        c.setdefault("corroborating_tools", ["claude"])
-        c.setdefault("prescore", 0.8)
-        c.setdefault("confidence_score", None)
-        c.setdefault("oracle", None)
-        c["status"] = "new"
-        cands.append(c)
+        if not isinstance(c, dict):
+            continue
+        loc = c.get("location") or {}
+        cwe = [x for x in (c.get("cwe") or []) if isinstance(x, str) and re.match(r"^CWE-\d+$", x)]
+        # Whitelist the raw LLM candidate to the schema's allowed finding keys (drop stray keys),
+        # clamping the enum-constrained fields so one bad value can't fail schema validation later.
+        cand = {
+            "id": stable_id("claude", c.get("rule_id", "llm"), loc.get("file"), loc.get("start_line")),
+            "tool": "claude",
+            "corroborating_tools": c.get("corroborating_tools") or ["claude"],
+            "rule_id": c.get("rule_id", "llm"),
+            "title": c.get("title", ""),
+            "cwe": cwe,
+            "category": clamp(c.get("category"), CATEGORIES, "other"),
+            "severity": clamp(c.get("severity"), set(ORDER), "medium"),
+            "status": "new",
+            "location": {"file": loc.get("file", ""), "start_line": loc.get("start_line"),
+                         "end_line": loc.get("end_line"), "snippet": loc.get("snippet")},
+            "claude_verdict": c.get("claude_verdict"),
+            "prescore": c.get("prescore", 0.8),
+            "confidence_score": None,
+            "oracle": None,
+        }
+        cands.append(cand)
     return cands
 
 
@@ -629,8 +539,12 @@ def review_improvements(client, model, findings, diagnostics, signals, cfg):
     res = []
     for i in (out if isinstance(out, list) else []):
         if isinstance(i, dict) and i.get("target") and i.get("suggestion"):
-            res.append({"target": i["target"], "gap": i.get("gap", ""), "suggestion": i["suggestion"],
-                        "evidence": i.get("evidence", []), "priority": i.get("priority", "medium"),
+            target = clamp(i["target"], IMPROVEMENT_TARGETS, None)
+            if target is None:  # off-enum target → skip rather than fail schema validation
+                continue
+            res.append({"target": target, "gap": i.get("gap", ""), "suggestion": i["suggestion"],
+                        "evidence": i.get("evidence", []),
+                        "priority": clamp(i.get("priority"), {"low", "medium", "high"}, "medium"),
                         "source": "review"})
     return res
 
@@ -654,6 +568,16 @@ ALLOWED_VERDICT_KEYS = {"is_true_positive", "confidence", "reasoning", "remediat
                         "exploitability", "reachability", "votes"}
 CATEGORIES = {"secret", "memory_safety", "injection", "crypto", "deserialization",
               "path_traversal", "dependency", "misconfig", "auth", "other"}
+# schema improvements.target enum
+IMPROVEMENT_TARGETS = {"prescreener", "vuln_triager", "memory_safety_auditor", "secret_validator",
+                       "semantic_analyzer", "pov_validator", "symbolic_validator", "root_cause_analyzer",
+                       "patch_generator", "patch_validator", "scanners", "config", "build", "panel", "patching"}
+# schema oracle.gaps[].target enum (narrower than IMPROVEMENT_TARGETS)
+GAP_TARGETS = {"prescreener", "vuln_triager", "memory_safety_auditor", "secret_validator",
+               "semantic_analyzer", "scanners", "config", "build"}
+# schema oracle.diagnostics[].type enum
+ORACLE_DIAG_TYPES = {"build_failed", "tool_missing", "harness_compile_error", "timeout",
+                     "sink_not_found", "no_input_found", "environment_error", "angr_not_installed", "other"}
 
 
 def absorb_verdict(f, verdict):
@@ -661,6 +585,10 @@ def absorb_verdict(f, verdict):
     its verdict — those belong on the FINDING (the verifier may reassess severity/category), not
     inside `claude_verdict`, which the schema restricts to a fixed key set. So: lift the reassessed
     fields onto the finding (guarded against the enums) and store only the allowed verdict keys."""
+    # Stash the pre-absorb scanner cwe/category so the SARIF enrichment (keyed on the original
+    # scanner values that merged.sarif still carries) can find this finding after a reassessment.
+    f.setdefault("_orig_cwe", list(f.get("cwe", [])))
+    f.setdefault("_orig_category", f.get("category"))
     if not verdict:
         f["claude_verdict"] = None
         return
@@ -671,7 +599,52 @@ def absorb_verdict(f, verdict):
     cwe = verdict.get("cwe")
     if isinstance(cwe, list) and cwe and all(isinstance(c, str) and re.match(r"^CWE-\d+$", c) for c in cwe):
         f["cwe"] = cwe
-    f["claude_verdict"] = {k: verdict[k] for k in ALLOWED_VERDICT_KEYS if k in verdict}
+    # Trim to the schema-allowed verdict keys, then BACKFILL the required keys + clamp enums so a
+    # partial/off-enum model verdict can't fail schema validation downstream.
+    cv = {k: verdict[k] for k in ALLOWED_VERDICT_KEYS if k in verdict}
+    cv["is_true_positive"] = as_bool(cv.get("is_true_positive"))
+    cv["confidence"] = clamp(cv.get("confidence"), {"low", "medium", "high"}, "medium")
+    cv["reasoning"] = cv.get("reasoning") or ""
+    votes = cv.get("votes")
+    if isinstance(votes, list):
+        for vote in votes:
+            if isinstance(vote, dict) and "confidence" in vote:
+                vote["confidence"] = clamp(vote.get("confidence"), {"low", "medium", "high"}, "medium")
+    f["claude_verdict"] = cv
+
+
+def _coerce_oracle(o):
+    """Coerce a raw LLM oracle result into the schema-valid `oracle` object: clamp the method enum,
+    drop/remap off-enum diagnostic types, keep only well-shaped gaps with valid targets, and make
+    exit_code int|None. One bad value here used to fail the whole summary's schema validation."""
+    exit_code = o.get("exit_code")
+    try:
+        exit_code = int(exit_code) if exit_code is not None else None
+    except (TypeError, ValueError):
+        exit_code = None
+    diags = []
+    for d in (o.get("diagnostics") or []):
+        if not isinstance(d, dict):
+            continue
+        diags.append({"type": clamp(d.get("type"), ORACLE_DIAG_TYPES, "other"),
+                      "detail": d.get("detail", "")})
+    gaps = []
+    for g in (o.get("gaps") or []):
+        if isinstance(g, dict) and clamp(g.get("target"), GAP_TARGETS, None) is not None:
+            gaps.append({"target": g["target"], "gap": g.get("gap", ""),
+                         "suggestion": g.get("suggestion", "")})
+    return {
+        "validated": as_bool(o.get("validated")),
+        "method": clamp(o.get("method"),
+                        {"sanitizer", "crash", "exploit", "test", "symbolic", "static_only", "not_attempted"},
+                        "static_only"),
+        "signal": o.get("signal"),
+        "command": o.get("command"),
+        "exit_code": exit_code,
+        "notes": o.get("notes"),
+        "diagnostics": diags,
+        "gaps": gaps,
+    }
 
 
 def finalize_status(f, verdict, panel_agree, cfg):
@@ -692,7 +665,7 @@ def synthesize(findings, meta, cfg, primary, prescreen_model, improvements=None)
     by_sev = {s: 0 for s in ORDER}
     by_status = {s: 0 for s in ("confirmed", "suppressed", "new", "needs_review", "deferred")}
     by_baseline = {s: 0 for s in ("introduced", "preexisting", "waived")}
-    oracle_n = 0
+    oracle_n = patches_proposed = patches_validated = 0
     for f in findings:
         f["confidence_score"] = confidence(f)
         by_sev[f["severity"]] = by_sev.get(f["severity"], 0) + 1
@@ -701,6 +674,11 @@ def synthesize(findings, meta, cfg, primary, prescreen_model, improvements=None)
             by_baseline[f["baseline_status"]] += 1
         if (f.get("oracle") or {}).get("validated"):
             oracle_n += 1
+        pstatus = (f.get("patch") or {}).get("status")
+        if pstatus in ("proposed", "validated"):
+            patches_proposed += 1
+        if pstatus == "validated":
+            patches_validated += 1
         f.pop("message", None)  # internal field, not in the schema
     # Read the version from the schema so the two can never drift.
     schema_version = json.loads(SCHEMA.read_text())["properties"]["schema_version"]["const"]
@@ -722,16 +700,23 @@ def synthesize(findings, meta, cfg, primary, prescreen_model, improvements=None)
         "totals": {
             "raw_findings": meta.get("raw_findings", len(findings)),
             "oracle_validated": oracle_n,
+            "patches_proposed": patches_proposed,
+            "patches_validated": patches_validated,
             "by_severity": by_sev, "by_status": by_status, "by_baseline": by_baseline,
         },
         "diagnostics": list(_DIAG),
         "improvements": improvements or [],
         "findings": findings,
     }
+    # SARIF enrichment keys on the ORIGINAL scanner cwe/category, so run it BEFORE dropping the
+    # _orig_* helper keys (which are not in the schema and must not reach the JSON summary).
+    write_sarif(findings)
+    for f in findings:
+        f.pop("_orig_cwe", None)
+        f.pop("_orig_category", None)
     (R / "sast-summary.json").write_text(json.dumps(summary, indent=2))
     (R / "diagnostics.json").write_text(json.dumps(list(_DIAG), indent=2))
     (R / "improvements.json").write_text(json.dumps(improvements or [], indent=2))
-    write_sarif(findings)
     write_markdown(summary)
     return summary
 
@@ -741,10 +726,15 @@ def write_sarif(findings):
     if not merged_path.exists():
         return
     doc = json.loads(merged_path.read_text())
-    fmap = {}
+    fmap, categories = {}, set()
     for f in findings:
         loc = f["location"]
-        fmap[cluster_key(loc.get("file"), loc.get("start_line"), f.get("cwe", []), f["category"])] = f
+        # Key on the PRE-absorb scanner cwe/category — absorb_verdict may have reassigned them, but
+        # merged.sarif still carries the original scanner values, so the reassessed keys would miss.
+        ocwe = f.get("_orig_cwe", f.get("cwe", []))
+        ocat = f.get("_orig_category", f["category"])
+        fmap[cluster_key(loc.get("file"), loc.get("start_line"), ocwe, ocat)] = f
+        categories.add(ocat)
     for run in doc.get("runs", []):
         for res in run.get("results", []):
             ploc = (res.get("locations") or [{}])[0].get("physicalLocation", {})
@@ -753,8 +743,7 @@ def write_sarif(findings):
             cwe = list((res.get("properties") or {}).get("cwe", []))
             cwe += [f"CWE-{m}" for m in re.findall(r"CWE-(\d+)", json.dumps(res))]
             f = None
-            for key in {cluster_key(file, line, cwe, c) for c in
-                        ("memory_safety", "secret", "injection", "other")}:
+            for key in {cluster_key(file, line, cwe, c) for c in categories}:
                 if key in fmap:
                     f = fmap[key]; break
             if not f:
@@ -843,9 +832,8 @@ def main():
     _DIAG.clear()
     cfg = yaml.safe_load(Path(args.config).read_text())
     primary, prescreen_model, second_model = models(cfg)
-    global _BEDROCK_CFG
-    _BEDROCK_CFG = cfg.get("bedrock", {})
-    bccfg = _BEDROCK_CFG.get("cache", {})
+    engine.configure(cfg.get("bedrock", {}))
+    bccfg = cfg.get("bedrock", {}).get("cache", {})
     if bccfg.get("enabled", True) and not OFFLINE:
         cache_load(REPO_ROOT / bccfg.get("path", ".sast-cache/llm-cache.json"))
 
@@ -859,7 +847,7 @@ def main():
     base, head = meta.get("base"), meta.get("head", "HEAD")
     print(f"[triage] {len(findings)} raw findings, scope={meta.get('scope')}, offline={OFFLINE}", file=sys.stderr)
 
-    client = make_client()
+    client = None if OFFLINE else make_client()
 
     # 0. Baseline: carry prior verdicts forward, apply waivers; only NEW findings need triage.
     bcfg = cfg.get("baseline", {})
@@ -916,14 +904,19 @@ def main():
                     {"model": second_model, "is_true_positive": bool(so.get("is_true_positive")), "confidence": so.get("confidence", "medium")},
                 ]
                 panel_agree = bool(so.get("is_true_positive")) or not agree_req
+            elif agree_req:
+                # Fail closed: the required second opinion is missing → don't confirm on the
+                # primary's vote alone; downgrade to needs_review and flag the gap.
+                panel_agree = False
+                record_diag("panel", "second_opinion_missing",
+                            "agreement required but second opinion returned no usable verdict", f["id"])
         f["status"] = finalize_status(f, verdict, panel_agree, cfg)
         if (not OFFLINE and oracle_cfg.get("enabled", True) and f["status"] in ("confirmed", "new")
                 and sev_idx(f["severity"]) >= sev_idx(oracle_cfg.get("min_severity", "high"))
                 and f["category"] in RUNNABLE_CATEGORIES):
             o = validate_oracle(client, primary, f, cfg)
             if o:
-                f["oracle"] = {k: o.get(k) for k in
-                               ("validated", "method", "signal", "command", "exit_code", "notes", "diagnostics", "gaps")}
+                f["oracle"] = _coerce_oracle(o)
 
     # introduced-but-not-escalated -> deferred (preexisting/waived keep their carried status)
     for f in to_triage:
@@ -943,8 +936,7 @@ def main():
         for f in targets[:scfg.get("max_targets", 3)]:
             o = symbolic_validate(client, primary, f, cfg)
             if o and o.get("validated"):
-                f["oracle"] = {k: o.get(k) for k in
-                               ("validated", "method", "signal", "command", "exit_code", "notes", "diagnostics", "gaps")}
+                f["oracle"] = _coerce_oracle(o)
         if targets:
             print(f"[triage] symbolic tier attempted {min(len(targets), scfg.get('max_targets', 3))} "
                   f"target(s)", file=sys.stderr)
@@ -957,6 +949,15 @@ def main():
     all_findings = findings + sem + variants
     R.mkdir(parents=True, exist_ok=True)
     (R / "verdicts.json").write_text(json.dumps(verdicts, indent=2, default=str))
+
+    # 6b. Patch stage (opt-in): RCA -> generate -> validate -> LLM-judge -> reflect. Advisory diffs only;
+    #     never auto-applied. Guards the dominant AIxCC failure mode (symptom-suppression) via the judge.
+    if not OFFLINE and cfg.get("patching", {}).get("enabled", False):
+        pmodel = os.environ.get("SAST_PATCH_MODEL") or cfg.get("patching", {}).get("model", "opus")
+        pmodel = {"sonnet": second_model, "opus": primary}.get(pmodel, pmodel)
+        ctx = {"load_prompt": load_prompt, "read_tools": READ_TOOLS, "read_impls": READ_IMPLS, "reports": R}
+        pp, pv = patch.run(client, pmodel, all_findings, cfg, ctx)
+        print(f"[triage] patch stage: {pp} proposed, {pv} deterministically validated", file=sys.stderr)
 
     # 7. Self-improvement: deterministic gap signals + lifted oracle gaps + optional retrospective.
     improvements = analyze_gaps(all_findings, _DIAG, cfg)

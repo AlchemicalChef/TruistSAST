@@ -62,8 +62,9 @@ control flow is explicit Python, the LLM is called at specific points.
 - **Roles** (system prompts in `sast/prompts/`): `prescreener` (Sonnet, cheap pre-score),
   `semantic_analyzer` (finds what scanners miss), `vuln_triager` / `memory_safety_auditor` /
   `secret_validator` (adversarial per-finding verdicts), `second_opinion` (Sonnet, model-diverse
-  panel vote), `pov_validator` (deterministic-oracle proof). Synthesis (statuses, confidence, SARIF +
-  JSON + markdown) is **pure Python** — deterministic, no LLM call.
+  panel vote), `pov_validator` (deterministic-oracle proof), and the opt-in **patch chain**
+  `root_cause_analyzer` → `patch_generator` → `patch_validator` (LLM-as-Judge). Synthesis (statuses,
+  confidence, SARIF + JSON + markdown) is **pure Python** — deterministic, no LLM call.
 - Tools are sandboxed: every path is confined to the repo root; `run` (compile/execute) is granted
   only to the oracle step and bounded by a timeout, inside the ephemeral egress-restricted container.
 - Every suppression carries a reason. A scanner `high`/`critical` the LLM judges a false positive —
@@ -84,6 +85,25 @@ The triage pipeline mirrors the techniques the AIxCC finalists and leading firms
 - **Multi-source agreement** — scanners are *candidates*; cross-tool corroboration plus a
   model-diverse second opinion drive a weighted `confidence_score`.
 - **LLM static analysis** — `semantic-analyzer` finds logic/authz/SSRF bugs pattern scanners miss.
+- **Confirmed vs. hypothesis** — verifiers must separate what they verified by reading code from what
+  they inferred, and lower confidence on unverifiable assumptions (TrustedSec: "the workflow matters,
+  not the prompt — separate confirmed behavior from hypotheses").
+
+### Patch stage (opt-in: `patching.enabled`) — the AIxCC patch pipeline
+
+For confirmed findings, propose a **minimal root-cause fix** as a unified diff, mirroring how the
+winning AIxCC teams (ATLANTIS, Buttercup, RoboDuck, FuzzingBrain) structured patching:
+
+- **RCA separated from synthesis** — `root_cause_analyzer` explains the underlying defect (not the
+  crash symptom) and the invariants to preserve; `patch_generator` then writes the fix (the SoK found
+  4 of the finalists treat these as distinct sub-problems).
+- **Guarded against the dominant failure mode** — 38–46% of auto-validated AIxCC patches were still
+  wrong because they *suppressed the symptom* (broad try/catch), fixed only the crashing path, or
+  removed functionality. So every patch faces an adversarial **LLM-as-Judge** (`patch_validator`) plus
+  a deterministic **only-source-modified** check (no editing tests/harness to pass), and a
+  **reflect/retry** loop ("consider 3 hypotheses for why it failed") on rejection.
+- **Advisory only** — patches are written to `reports/patches/<id>.diff` and recorded in the finding's
+  `patch` object for human review; they are **never auto-applied** to the repo.
 
 ### Cross-run baseline, waivers & variant analysis
 
@@ -140,13 +160,16 @@ The triage pipeline mirrors the techniques the AIxCC finalists and leading firms
 ## The report contract (what a downstream agent consumes)
 
 - **`reports/sast-summary.json`** — validates against `sast/schema/sast-summary.schema.json`
-  (**v1.4.0** — the schema is the source of truth for the full shape). Scan metadata, `totals`
-  (by severity / status / baseline), and per-finding `{id, fingerprint, tool, corroborating_tools,
-  rule_id, cwe[], category, severity, status, baseline_status, variant_of, prescore,
-  confidence_score, location, claude_verdict{is_true_positive, confidence, reasoning, remediation,
-  exploitability, reachability, votes}, oracle{validated, method, signal, diagnostics, gaps}, waiver}`.
+  (**v1.5.0** — the schema is the source of truth for the full shape). Scan metadata, `totals`
+  (by severity / status / baseline, plus `oracle_validated` / `patches_proposed` / `patches_validated`),
+  and per-finding `{id, fingerprint, tool, corroborating_tools, rule_id, cwe[], category, severity,
+  status, baseline_status, variant_of, prescore, confidence_score, location,
+  claude_verdict{is_true_positive, confidence, reasoning, remediation, exploitability, reachability,
+  votes}, oracle{validated, method, signal, diagnostics, gaps},
+  patch{status, root_cause, strategy, diff, validation, judge, attempts}, waiver}`.
   `status` ∈ `confirmed | suppressed | new | needs_review | deferred`;
-  `baseline_status` ∈ `introduced | preexisting | waived`.
+  `baseline_status` ∈ `introduced | preexisting | waived`;
+  `patch.status` ∈ `validated | proposed | rejected | not_attempted`.
 - **`reports/sast-report.sarif`** — canonical SARIF 2.1.0, every scanner result enriched with the
   triage verdict; suppressed findings retained with a SARIF `suppressions` justification.
 - **`reports/sast-report.md`** — human summary (incl. an operational-diagnostics section).

@@ -66,6 +66,14 @@ def post_mr_comment(body: str) -> None:
         print(f"[gate] MR comment failed: {exc}", file=sys.stderr)
 
 
+def md_cell(value) -> str:
+    """Sanitize untrusted free-text for inline use in a markdown table cell:
+    strip pipes/backticks and collapse newlines so a finding's text cannot
+    corrupt the table or break out of a code span."""
+    s = "" if value is None else str(value)
+    return s.replace("|", "\\|").replace("`", "'").replace("\r", " ").replace("\n", " ")
+
+
 def render_comment(summary: dict, passed: bool, blocking: list[str]) -> str:
     t = summary["totals"]["by_severity"]
     s = summary["totals"]["by_status"]
@@ -107,11 +115,12 @@ def render_comment(summary: dict, passed: bool, blocking: list[str]) -> str:
             proven = "🔬 " if (f.get("oracle") or {}).get("validated") else ""
             conf = f.get("confidence_score")
             conf_s = f" · conf {conf}" if conf is not None else ""
+            remediation = (f.get("claude_verdict") or {}).get("remediation") or f.get("title", "")
             lines.append(
-                f"- {proven}`{f.get('severity','?')}` **{f.get('rule_id','?')}** "
-                f"({', '.join(f.get('cwe', [])) or 'no CWE'}) — "
-                f"`{loc.get('file','?')}:{loc.get('start_line','?')}`{conf_s} — "
-                f"{(f.get('claude_verdict') or {}).get('remediation') or f.get('title','')}")
+                f"- {proven}`{md_cell(f.get('severity','?'))}` **{md_cell(f.get('rule_id','?'))}** "
+                f"({md_cell(', '.join(f.get('cwe', [])) or 'no CWE')}) — "
+                f"`{md_cell(loc.get('file','?'))}:{md_cell(loc.get('start_line','?'))}`{conf_s} — "
+                f"{md_cell(remediation)}")
     else:
         lines.append("No findings at or above the gate threshold.")
     lines.append("")
@@ -131,6 +140,18 @@ def main() -> int:
     floor = cfg.get("scanner_severity_floor", True)
     require_oracle = bool((cfg.get("oracle") or {}).get("require_for_block", False))
     block_on = os.environ.get("SAST_BLOCK_ON", cfg.get("block_on", "all"))
+
+    # Validate config-derived enums before use: an unvalidated fail_on raises a
+    # misattributed ValueError in ORDER.index, and an unvalidated block_on
+    # silently falls through to block-on-all while being written to the summary.
+    if fail_on not in ORDER:
+        print(f"[gate] config error: SAST_FAIL_ON/fail_on={fail_on!r} not in {ORDER}",
+              file=sys.stderr)
+        return 3
+    if block_on not in ("all", "introduced"):
+        print(f"[gate] config error: SAST_BLOCK_ON/block_on={block_on!r} "
+              f"not in {{'all', 'introduced'}}", file=sys.stderr)
+        return 3
     threshold = ORDER.index(fail_on)
 
     blocking = []

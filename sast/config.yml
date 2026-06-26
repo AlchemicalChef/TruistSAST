@@ -1,7 +1,9 @@
 # SAST toolkit configuration.
 # Edit this file to enable/disable scanners, tune severity gating, and scope the scan.
-# Every value here is overridable by an environment variable of the same name uppercased
-# and prefixed with SAST_ (e.g. SAST_FAIL_ON=critical).
+# NOT every value is env-overridable — only a specific set of overrides is read at runtime:
+#   SAST_FAIL_ON, SAST_OFFLINE, SAST_UPDATE_BASELINE, SAST_PRIMARY_MODEL, SAST_PRESCREEN_MODEL,
+#   SAST_SECOND_OPINION_MODEL, SAST_PATCH_MODEL, SAST_IMPROVEMENT_MODEL (plus SAST_REPO_ROOT / SAST_SCOPE
+#   / SAST_BASE_SHA / SAST_HEAD_SHA from CI). Anything else must be edited here.
 
 # ---------------------------------------------------------------------------
 # Scan scope
@@ -185,6 +187,21 @@ symbolic:
   min_severity: "high"
   max_targets: 3           # cap findings that get symbolic execution per run (very expensive)
   timeout_seconds: 600
+
+# ---------------------------------------------------------------------------
+# Patch stage (OPT-IN) — the AIxCC patch pipeline: RCA -> generate -> validate -> LLM-judge -> reflect.
+# For confirmed findings, proposes a MINIMAL root-cause fix as a unified diff (reports/patches/<id>.diff)
+# plus a `patch` object on the finding. ADVISORY ONLY — never auto-applied to the repo.
+# The adversarial LLM-judge + only-source-modified check guard the dominant AIxCC failure mode:
+# patches that suppress the crash symptom rather than fix the defect.
+# ---------------------------------------------------------------------------
+patching:
+  enabled: false              # opt-in; produces patch artifacts for human review
+  min_severity: "high"        # only patch findings this severe or worse
+  require_oracle: false       # if true, only patch oracle-validated findings (highest precision)
+  max_patches: 20             # cap fixes attempted per run (cost guard)
+  max_attempts: 2             # generate->judge->reflect retries per finding before giving up
+  model: "opus"               # SAST_PATCH_MODEL overrides; correctness-sensitive, default primary/Opus
 
 # ---------------------------------------------------------------------------
 # Self-improvement feedback. Deterministic cross-finding signals always run (oracle↔verifier

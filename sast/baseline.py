@@ -23,7 +23,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import date
+import sys
+from datetime import date, datetime
 from fnmatch import fnmatch
 from pathlib import Path
 
@@ -34,7 +35,18 @@ def fingerprint(f: dict) -> str:
     snippet = loc.get("snippet")
     cwe = f.get("cwe") or []
     primary = cwe[0] if cwe else f.get("category", "other")
-    code = re.sub(r"\s+", " ", (snippet or f.get("rule_id", "") or "")).strip().lower()
+    if snippet:
+        # snippet present → line-insensitive (survives line shifts); a real edit
+        # changes the code and so the fingerprint, re-opening it for triage.
+        code = re.sub(r"\s+", " ", snippet).strip().lower()
+    else:
+        # no snippet: rule_id alone collapses distinct findings (same file+CWE+rule,
+        # different lines). Fold in a coarse start_line bucket so they stay distinct
+        # while still tolerating small line drift.
+        rule = (f.get("rule_id") or "").strip().lower()
+        line = loc.get("start_line")
+        bucket = "" if line is None else str(int(line) // 10)
+        code = f"{rule}#{bucket}"
     return hashlib.sha256(f"{file}|{primary}|{code}".encode()).hexdigest()[:16]
 
 
@@ -53,19 +65,48 @@ def load_waivers(path: Path) -> list:
     try:
         import yaml
         data = yaml.safe_load(path.read_text()) or []
-        return data if isinstance(data, list) else data.get("waivers", [])
-    except Exception:
+    except (OSError, ImportError) as e:
+        # file unreadable / yaml unavailable: warn loudly — do NOT silently disable
+        # all suppressions by returning [].
+        print(f"[baseline] WARNING: could not load waivers from {path}: {e!r}", file=sys.stderr)
         return []
+    except Exception as e:  # yaml.YAMLError and friends — malformed file
+        print(f"[baseline] WARNING: unparseable waivers file {path}: {e!r}", file=sys.stderr)
+        return []
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        return data.get("waivers", [])
+    print(f"[baseline] WARNING: mis-shaped waivers file {path}: expected list or "
+          f"{{'waivers': [...]}}, got {type(data).__name__}", file=sys.stderr)
+    return []
+
+
+def _to_date(exp) -> date | None:
+    """Coerce a YAML expiry into a date. YAML may parse `2026-12-31 10:00:00` as a
+    datetime (or a bare date); fall back to parsing the leading YYYY-MM-DD of a string.
+    Returns None on failure so callers can decide a fail-safe policy."""
+    if isinstance(exp, datetime):
+        return exp.date()
+    if isinstance(exp, date):
+        return exp
+    try:
+        return date.fromisoformat(str(exp)[:10])
+    except (ValueError, TypeError):
+        return None
 
 
 def _waiver_matches(f: dict, fp: str, w: dict, today: date) -> bool:
     exp = w.get("expires")
     if exp:
-        try:
-            if date.fromisoformat(str(exp)) < today:
-                return False  # expired → no longer suppresses
-        except ValueError:
-            return False
+        exp_date = _to_date(exp)
+        if exp_date is None:
+            # unparseable expiry: fail SAFE — keep suppressing — but warn so the
+            # bad waiver gets fixed instead of silently dropping suppression.
+            print(f"[baseline] WARNING: unparseable waiver expiry {exp!r}; "
+                  f"keeping suppression active (fail-safe)", file=sys.stderr)
+        elif exp_date < today:
+            return False  # expired → no longer suppresses
     if w.get("fingerprint"):
         return w["fingerprint"] == fp
     rule_ok = (not w.get("rule_id")) or w["rule_id"] == f.get("rule_id")
@@ -95,7 +136,7 @@ def apply_baseline(findings: list, baseline: dict, waivers: list, today: date | 
             if b.get("reasoning") is not None:
                 f["claude_verdict"] = {
                     "is_true_positive": bool(b.get("is_true_positive")),
-                    "confidence": b.get("confidence", "medium"),
+                    "confidence": b.get("confidence") or "medium",
                     "reasoning": b.get("reasoning"),
                     "remediation": b.get("remediation"), "exploitability": None,
                     "reachability": None, "votes": None,
@@ -120,7 +161,7 @@ def update_baseline(findings: list, path: Path, today: date | None = None) -> No
         out[fp] = {
             "status": f["status"],
             "is_true_positive": v.get("is_true_positive"),
-            "confidence": v.get("confidence"),
+            "confidence": v.get("confidence") or "medium",
             "severity": f.get("severity"),
             "rule_id": f.get("rule_id"),
             "file": f.get("location", {}).get("file"),

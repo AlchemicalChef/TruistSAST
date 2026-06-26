@@ -1,0 +1,9 @@
+# Web-assessment waivers — auditable, expiring suppressions (same model as the SAST toolkit).
+# A finding matching an UNEXPIRED entry is marked `waived` and never blocks. Reviewed like code.
+# Match by `fingerprint` (from reports/webassess-summary.json) or `rule_id` + `url` glob.
+# Every entry requires a reason, approver, and expiry.
+#
+# - fingerprint: "a1b2c3d4e5f60718"
+#   reason: "Accepted risk — internal-only endpoint behind mTLS; tracked in RISK-123."
+#   approver: "appsec@truist.com"
+#   expires: "2026-12-31"

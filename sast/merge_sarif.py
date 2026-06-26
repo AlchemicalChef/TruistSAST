@@ -75,10 +75,18 @@ def categorize(tool: str, rule_id: str, cwe: list[str]) -> str:
 
 
 def extract_cwe(res: dict) -> list[str]:
-    cwe = list((res.get("properties") or {}).get("cwe", []) or [])
-    # also sweep tags + message text
-    text = json.dumps(res)
-    cwe += [f"CWE-{m}" for m in CWE_RE.findall(text)]
+    props = res.get("properties") or {}
+    cwe = list(props.get("cwe", []) or [])  # properties.cwe is authoritative → first
+    # Scope the regex sweep to fields that actually carry CWEs, so an incidental
+    # CWE elsewhere in the result can't be captured as the primary (which seeds the
+    # fingerprint): properties.tags, message.text, and rule taxa if present.
+    scoped: list[str] = []
+    scoped += [str(t) for t in (props.get("tags") or [])]
+    scoped.append((res.get("message") or {}).get("text", ""))
+    for taxa in (res.get("taxa") or []):
+        if isinstance(taxa, dict):
+            scoped += [str(taxa.get("id", "")), str(taxa.get("name", ""))]
+    cwe += [f"CWE-{mm}" for s in scoped for mm in CWE_RE.findall(s)]
     # normalize/dedup
     seen, out = set(), []
     for c in cwe:
@@ -94,11 +102,19 @@ def stable_id(tool, rule_id, file, line, snippet) -> str:
     return hashlib.sha256(key.encode()).hexdigest()[:16]
 
 
-def cluster_key(file, line, cwe, category) -> str:
+def cluster_key(file, line, cwe, category, rule_id=None, message=None, snippet=None) -> str:
     """Cluster findings across tools: same file + line + primary CWE (or category)
     is treated as one bug, so cppcheck/flawfinder/semgrep reporting it collapse into
-    a single triage with a corroborating-tools list (a multi-source agreement signal)."""
+    a single triage with a corroborating-tools list (a multi-source agreement signal).
+
+    Line-less findings (dependency/secret/misconfig) all share `file|None|primary`,
+    which would collapse distinct CVEs/secrets in one file into one entry. When line
+    is None, add a discriminator (rule_id + a short hash of message/snippet) so
+    distinct findings stay distinct."""
     primary = cwe[0] if cwe else category
+    if line is None:
+        disc = hashlib.sha256(f"{rule_id or ''}|{message or snippet or ''}".encode()).hexdigest()[:12]
+        return f"{file}|None|{primary}|{disc}"
     return f"{file}|{line}|{primary}"
 
 
@@ -124,7 +140,7 @@ def main() -> int:
                 cwe = extract_cwe(res)
                 cat = categorize(tool, rule_id, cwe)
                 sev = severity_from_result(res)
-                ckey = cluster_key(file, line, cwe, cat)
+                ckey = cluster_key(file, line, cwe, cat, rule_id, msg, snippet)
                 order = ["info", "low", "medium", "high", "critical"]
                 if ckey in normalized:
                     # same bug from another tool: corroborate, take max severity, union CWEs.

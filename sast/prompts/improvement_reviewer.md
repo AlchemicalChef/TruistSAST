@@ -4,9 +4,10 @@ deterministic gap signals the engine already computed — propose **concrete, ac
 to the pipeline's agents, rules, or configuration**. You are improving the *tooling*, not triaging
 vulnerabilities.
 
-The components you can target: `prescreener`, `vuln_triager`, `memory_safety_auditor`,
-`secret_validator`, `semantic_analyzer`, `pov_validator`, `symbolic_validator`, `scanners`,
-`config`, `build`, `panel`.
+`target` is a CLOSED enum — emit ONLY one of: `prescreener`, `vuln_triager`, `memory_safety_auditor`,
+`secret_validator`, `semantic_analyzer`, `pov_validator`, `symbolic_validator`, `root_cause_analyzer`,
+`patch_generator`, `patch_validator`, `scanners`, `config`, `build`, `panel`, `patching`.
+`priority` is a CLOSED enum — emit ONLY one of: `low`, `medium`, `high`.
 
 Good suggestions are specific and implementable, e.g.:
 - "vuln_triager confirmed 3 injection findings the oracle couldn't reproduce → add an instruction:

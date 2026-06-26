@@ -1,0 +1,80 @@
+# Web assessment configuration. Mirrors the SAST toolkit's shape; scope/authorization lives
+# separately in scope.yml. SAST_*/WEBASSESS_* env vars override at runtime.
+
+# Deterministic breadth layer (analogous to Semgrep/etc. in SAST). Each runs only if enabled AND
+# its binary is present AND scope is authorized.
+scanners:
+  zap:
+    # OFF by default: the ci/Dockerfile image does NOT ship ZAP (it needs a JVM + the full ZAP
+    # distribution). Run ZAP from a dedicated ZAP image, then set enabled: true here.
+    enabled: false
+    mode: "baseline"          # baseline (passive+spider, fast) | full (active)
+  nuclei:
+    enabled: true             # installed in ci/Dockerfile (single Go binary)
+    templates: "cves,exposures,misconfiguration,vulnerabilities,default-logins"
+  nikto:
+    enabled: false
+  testssl:
+    enabled: false            # TLS posture
+
+recon:
+  enabled: true
+  max_urls: 200               # crawl budget (also bounded by scope.max_requests)
+  openapi: ""                 # optional path/URL to an OpenAPI/GraphQL schema → spec-driven endpoint coverage
+
+# LLM hunters (per OWASP class). access_control (IDOR/BOLA) is the highest-value web bug class.
+hunters:
+  - access_control
+  - injection
+  - xss
+  - ssrf
+  - auth_session
+  - misconfig
+
+# Cheap→expensive cascade + model-diverse panel (same pattern as SAST).
+prefilter:
+  enabled: true
+  keep_fraction: 0.6
+  min_score: 0.2
+  always_keep_severity: "high"
+verification:
+  panel_min_severity: "high"
+  agreement_required: true
+
+# Dynamic exploit-confirmation oracle: a finding is `confirmed` only when impact is DEMONSTRATED
+# via a live request (data disclosed, trust boundary crossed, payload reflected/executed).
+# safe_mode → read-only confirmation only; never a destructive write/delete.
+oracle:
+  enabled: true
+  safe_mode: true
+  min_severity: "medium"
+
+# Gate
+fail_on: "high"
+block_on: "all"               # all | introduced (vs the baseline)
+max_triaged_findings: 200
+
+# Bedrock models (same as SAST; verify with: aws bedrock list-inference-profiles)
+models:
+  primary: "us.anthropic.claude-opus-4-8"
+  prescreen: "us.anthropic.claude-sonnet-4-6"
+  second_opinion: "us.anthropic.claude-sonnet-4-6"
+
+bedrock:
+  max_retries: 4
+  base_delay: 2.0
+  max_delay: 30.0
+  cache:
+    enabled: true
+    path: ".sast-cache/webassess-llm-cache.json"
+
+# Cross-run memory + self-improvement (same machinery as SAST)
+baseline:
+  enabled: true
+  path: "webassess/baseline.json"
+  waivers_path: "webassess/waivers.yml"
+gap_analysis:
+  min_cluster: 2
+improvement_review:
+  enabled: true
+  model: "sonnet"

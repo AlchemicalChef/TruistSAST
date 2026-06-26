@@ -44,19 +44,51 @@ def load_config(path: Path) -> dict:
         return yaml.safe_load(fh)
 
 
-def changed_files(base: str, head: str) -> list[str]:
-    """Files changed between base and head (added/modified/copied/renamed)."""
+def changed_files(base: str, head: str, diagnostics: list | None = None) -> list[str]:
+    """Files changed between base and head (added/modified/copied/renamed).
+
+    Prefers the symmetric-difference (3-dot) diff. On failure (e.g. a shallow
+    clone with no common history) it falls back to an explicit merge-base diff
+    rather than `git diff base`, which would compare the base against the working
+    tree and silently broaden scope. The fallback is recorded as a diagnostic.
+    """
     try:
         out = subprocess.run(
             ["git", "diff", "--name-only", "--diff-filter=ACMR", f"{base}...{head}"],
             cwd=REPO_ROOT, capture_output=True, text=True, check=True,
         ).stdout
     except subprocess.CalledProcessError:
-        # base may be unrelated; fall back to comparing against base directly
-        out = subprocess.run(
-            ["git", "diff", "--name-only", "--diff-filter=ACMR", base],
+        # 3-dot diff failed (base may be unrelated or history shallow).
+        # Prefer an explicit merge-base diff so scope stays the symmetric diff;
+        # only if that also fails do we compare against base directly.
+        mb = subprocess.run(
+            ["git", "merge-base", base, head],
             cwd=REPO_ROOT, capture_output=True, text=True, check=False,
-        ).stdout
+        )
+        if mb.returncode == 0 and mb.stdout.strip():
+            merge_base = mb.stdout.strip()
+            out = subprocess.run(
+                ["git", "diff", "--name-only", "--diff-filter=ACMR", merge_base, head],
+                cwd=REPO_ROOT, capture_output=True, text=True, check=False,
+            ).stdout
+            if diagnostics is not None:
+                diagnostics.append({
+                    "code": "diff-fallback-merge-base",
+                    "message": (f"3-dot diff {base}...{head} failed; fell back to "
+                                f"`git diff {merge_base} {head}` (merge-base)."),
+                })
+        else:
+            out = subprocess.run(
+                ["git", "diff", "--name-only", "--diff-filter=ACMR", base],
+                cwd=REPO_ROOT, capture_output=True, text=True, check=False,
+            ).stdout
+            if diagnostics is not None:
+                diagnostics.append({
+                    "code": "diff-scope-degraded",
+                    "message": (f"3-dot diff and merge-base both failed for {base}...{head}; "
+                                f"fell back to `git diff {base}` against the working tree — "
+                                f"scope may be broader than the merge request diff."),
+                })
     return [f for f in out.splitlines() if (REPO_ROOT / f).is_file()]
 
 
@@ -65,10 +97,24 @@ def excluded(path: str, patterns: list[str]) -> bool:
     return any(fnmatch(path, p) or fnmatch(path, p.rstrip("/*") + "/*") for p in patterns)
 
 
-def collect_targets(cfg: dict, scope: str, base: str | None, head: str) -> list[str]:
+def collect_targets(cfg: dict, scope: str, base: str | None, head: str,
+                    meta: dict | None = None) -> list[str]:
     excludes = cfg.get("exclude_paths", [])
+    diagnostics = meta.setdefault("diagnostics", []) if meta is not None else None
+    if scope == "diff" and not base:
+        # No base to diff against; we can only scan the full tree. Relabel the
+        # scope so the reported scope matches what we actually scanned.
+        if meta is not None:
+            meta["scope"] = "full"
+        if diagnostics is not None:
+            diagnostics.append({
+                "code": "diff-scope-no-base",
+                "message": ("scope=diff requested but no base SHA was provided; "
+                            "falling back to a full-tree scan and relabeling scope as 'full'."),
+            })
+        scope = "full"
     if scope == "diff" and base:
-        files = [f for f in changed_files(base, head) if not excluded(f, excludes)]
+        files = [f for f in changed_files(base, head, diagnostics) if not excluded(f, excludes)]
     else:
         files = []
         for root in cfg.get("target_paths", ["."]):
@@ -82,6 +128,55 @@ def collect_targets(cfg: dict, scope: str, base: str | None, head: str) -> list[
 
 def by_ext(files: list[str], exts: set[str]) -> list[str]:
     return [f for f in files if Path(f).suffix.lower() in exts]
+
+
+def _result_uri(res: dict) -> str | None:
+    """Best-effort artifact file URI for a SARIF result."""
+    for loc in res.get("locations", []) or []:
+        uri = (((loc.get("physicalLocation") or {}).get("artifactLocation") or {})
+               .get("uri"))
+        if uri:
+            return uri
+    return None
+
+
+def filter_sarif_scope(data: dict, cfg: dict, files: list[str], scope: str) -> dict:
+    """Post-filter a SARIF log so its results honor exclude_paths and (on diff
+    scope) the in-scope `files` list — for scanners that always scan the whole
+    tree (gitleaks, trivy) and so cannot be told the scope up front.
+
+    File URIs are normalized relative to REPO_ROOT before comparison; results
+    whose URI cannot be resolved to a path are kept (fail-open) rather than
+    dropped, to avoid hiding findings on parse quirks.
+    """
+    excludes = cfg.get("exclude_paths", [])
+    in_scope = set(files) if scope == "diff" else None
+
+    def keep(res: dict) -> bool:
+        uri = _result_uri(res)
+        if not uri:
+            return True
+        # Normalize file:// and absolute paths to a repo-relative path.
+        rel = uri
+        if rel.startswith("file://"):
+            rel = rel[len("file://"):]
+        try:
+            p = Path(rel)
+            if p.is_absolute():
+                rel = str(p.relative_to(REPO_ROOT))
+        except ValueError:
+            return True  # outside the repo / unresolvable — keep it
+        if excluded(rel, excludes):
+            return False
+        if in_scope is not None and rel not in in_scope:
+            return False
+        return True
+
+    for run_obj in data.get("runs", []) or []:
+        results = run_obj.get("results")
+        if isinstance(results, list):
+            run_obj["results"] = [r for r in results if keep(r)]
+    return data
 
 
 def have(binary: str) -> bool:
@@ -149,7 +244,11 @@ def run_semgrep(cfg, files, scope) -> tuple[str, str | None, dict | None]:
     args = ["semgrep", "scan", "--sarif", "--quiet", "--error", "--timeout", "120"]
     for c in cfg["scanners"]["semgrep"].get("configs", []):
         args += ["--config", c]
-    args += (files if scope == "diff" else cfg.get("target_paths", ["."]))
+    # `files` is already exclude-filtered (and, on full scope, the full
+    # exclude-filtered tree) so passing it honors exclude_paths in both scopes.
+    if not files:
+        return "skipped", None, None
+    args += files
     cp = run(args)
     try:
         data = json.loads(cp.stdout)
@@ -168,19 +267,24 @@ def run_gitleaks(cfg, files, scope) -> tuple[str, str | None, dict | None]:
     run(["gitleaks", "dir", str(REPO_ROOT), "--report-format", "sarif",
          "--report-path", str(out), "--no-banner", "--exit-code", "0"])
     if out.exists():
-        return "ran", tool_version("gitleaks"), json.loads(out.read_text())
+        # gitleaks always scans the whole tree; post-filter so its results
+        # honor exclude_paths and (on diff scope) the in-scope file list.
+        data = filter_sarif_scope(json.loads(out.read_text()), cfg, files, scope)
+        out.write_text(json.dumps(data, indent=2))
+        return "ran", tool_version("gitleaks"), data
     return "error", None, None
 
 
 def run_flawfinder(cfg, files, scope) -> tuple[str, str | None, dict | None]:
-    cfiles = by_ext(files, C_CPP_EXT) if scope == "diff" else None
+    cfiles = by_ext(files, C_CPP_EXT)
     if not have("flawfinder"):
         return "skipped", None, None
-    if scope == "diff" and not cfiles:
+    if not cfiles:
         return "skipped", None, None
     args = ["flawfinder", "--sarif", "--minlevel",
             str(cfg["scanners"]["flawfinder"].get("min_level", 1))]
-    args += cfiles if scope == "diff" else cfg.get("target_paths", ["."])
+    # `files` is exclude-filtered in both scopes, so honor exclude_paths.
+    args += cfiles
     cp = run(args)
     try:
         data = json.loads(cp.stdout)
@@ -194,8 +298,10 @@ def run_cppcheck(cfg, files, scope) -> tuple[str, str | None, dict | None]:
     cfiles = by_ext(files, C_CPP_EXT)
     if not have("cppcheck"):
         return "skipped", None, None
-    targets = cfiles if scope == "diff" else cfg.get("target_paths", ["."])
-    if scope == "diff" and not cfiles:
+    # `files` is exclude-filtered in both scopes, so passing the C subset honors
+    # exclude_paths even on full scope.
+    targets = cfiles
+    if not cfiles:
         return "skipped", None, None
     args = ["cppcheck", f"--enable={cfg['scanners']['cppcheck'].get('enable', 'all')}",
             "--inconclusive", "--xml", "--xml-version=2", *targets]
@@ -265,8 +371,10 @@ def run_bandit(cfg, files, scope) -> tuple[str, str | None, dict | None]:
     pyfiles = by_ext(files, PY_EXT)
     if not have("bandit"):
         return "skipped", None, None
-    targets = pyfiles if scope == "diff" else cfg.get("target_paths", ["."])
-    if scope == "diff" and not pyfiles:
+    # `files` is exclude-filtered in both scopes, so passing the Python subset
+    # honors exclude_paths even on full scope.
+    targets = pyfiles
+    if not pyfiles:
         return "skipped", None, None
     # Prefer SARIF (needs bandit-sarif-formatter); fall back to JSON->SARIF.
     out = RAW_DIR / "bandit.sarif"
@@ -301,7 +409,11 @@ def run_trivy(cfg, files, scope) -> tuple[str, str | None, dict | None]:
     run(["trivy", "fs", "--quiet", "--format", "sarif", "--scanners", scanners,
          "--output", str(out), str(REPO_ROOT)])
     if out.exists():
-        return "ran", tool_version("trivy"), json.loads(out.read_text())
+        # trivy always scans the whole tree; post-filter so its results honor
+        # exclude_paths and (on diff scope) the in-scope file list.
+        data = filter_sarif_scope(json.loads(out.read_text()), cfg, files, scope)
+        out.write_text(json.dumps(data, indent=2))
+        return "ran", tool_version("trivy"), data
     return "error", None, None
 
 
@@ -325,16 +437,19 @@ def main() -> int:
     args = ap.parse_args()
 
     cfg = load_config(Path(args.config))
-    files = collect_targets(cfg, args.scope, args.base, args.head)
-    print(f"[orchestrate] scope={args.scope} in-scope files={len(files)}", file=sys.stderr)
+    meta = {"scope": args.scope, "base": args.base, "head": args.head,
+            "tools": [], "diagnostics": []}
+    files = collect_targets(cfg, args.scope, args.base, args.head, meta)
+    # collect_targets may relabel scope (e.g. diff with no base → full).
+    effective_scope = meta["scope"]
+    print(f"[orchestrate] scope={effective_scope} in-scope files={len(files)}", file=sys.stderr)
 
-    meta = {"scope": args.scope, "base": args.base, "head": args.head, "tools": []}
     for key, runner in SCANNERS.items():
         if not cfg["scanners"].get(key, {}).get("enabled", False):
             meta["tools"].append({"name": key, "status": "disabled", "version": None})
             continue
         try:
-            status, version, _ = runner(cfg, files, args.scope)
+            status, version, _ = runner(cfg, files, effective_scope)
         except Exception as exc:  # never let one scanner abort the whole run
             print(f"[orchestrate] {key} errored: {exc}", file=sys.stderr)
             status, version = "error", None

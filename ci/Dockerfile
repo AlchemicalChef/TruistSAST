@@ -41,6 +41,14 @@ RUN arch="$(dpkg --print-architecture)"; case "$arch" in amd64) gl=x64;; arm64) 
 RUN curl -sSL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
       | sh -s -- -b /usr/local/bin
 
+# Nuclei (webassess DAST) — a single Go binary; pinned release. ZAP is NOT installed here (it needs a
+# JVM + the full ZAP distribution); run webassess/zap from a dedicated ZAP image (config zap.enabled).
+ARG NUCLEI_VERSION=3.3.7
+RUN arch="$(dpkg --print-architecture)"; case "$arch" in amd64) nu=amd64;; arm64) nu=arm64;; *) nu=amd64;; esac; \
+    curl -sSL "https://github.com/projectdiscovery/nuclei/releases/download/v${NUCLEI_VERSION}/nuclei_${NUCLEI_VERSION}_linux_${nu}.zip" -o /tmp/nuclei.zip \
+    && unzip -q /tmp/nuclei.zip -d /tmp/nuclei && install /tmp/nuclei/nuclei /usr/local/bin/nuclei \
+    && rm -rf /tmp/nuclei /tmp/nuclei.zip
+
 # AWS CLI v2 (for Bedrock model verification / optional STS path).
 RUN arch="$(uname -m)"; \
     curl -sSL "https://awscli.amazonaws.com/awscli-exe-linux-${arch}.zip" -o /tmp/awscliv2.zip \
@@ -53,5 +61,5 @@ WORKDIR /home/sast
 
 RUN semgrep --version && gitleaks version && trivy --version \
     && cppcheck --version && flawfinder --version && bandit --version \
-    && clang --version && aws --version \
-    && python3 -c "import anthropic, boto3; print('anthropic', anthropic.__version__)"
+    && clang --version && aws --version && nuclei -version \
+    && python3 -c "import anthropic, boto3, jsonschema, yaml; print('anthropic', anthropic.__version__)"

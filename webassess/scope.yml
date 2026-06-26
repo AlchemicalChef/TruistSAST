@@ -1,0 +1,28 @@
+# Authorization & scope for the web assessment — reviewed like code, committed to the repo.
+# The run REFUSES to start unless authorized:true, an authorization_ref is set, and at least one
+# in-scope target is listed. Point this ONLY at applications you are authorized to assess.
+
+authorized: false             # flip to true only for authorized targets (or set WEBASSESS_AUTHORIZED=1 in CI)
+authorized_by: ""             # who signed off (name / team)
+authorization_ref: ""         # ticket / change record / written authorization reference
+
+targets:                      # in-scope base URLs — host[:port] allowlist. Staging / non-prod you own.
+  # - "https://staging.myapp.internal"
+  # - "https://qa.myapp.internal:8443"
+
+out_of_scope:                 # path globs that must never be touched, even on an in-scope host
+  - "/admin/delete*"
+  - "/logout*"
+  - "/*/danger*"
+
+safe_mode: true               # block destructive verbs; exploit confirmation must be read-only
+blocked_methods: ["DELETE"]   # blocked entirely while safe_mode is on
+max_requests: 2000            # per-run request budget (hard stop)
+max_duration_seconds: 1800    # per-run wall-clock cap
+rate_limit_per_sec: 5         # politeness / DoS guard
+
+auth:                         # how to authenticate — ENV VAR NAMES ONLY, never inline a secret
+  type: "none"                # none | bearer | cookie | login
+  token_env: "WEBASSESS_TOKEN"   # bearer: sends Authorization: Bearer $WEBASSESS_TOKEN
+  # cookie_env: "WEBASSESS_COOKIE"
+  # login: { url: "/login", username_env: "WEBASSESS_USER", password_env: "WEBASSESS_PASS" }

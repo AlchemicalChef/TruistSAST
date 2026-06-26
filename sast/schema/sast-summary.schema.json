@@ -9,8 +9,8 @@
   "properties": {
     "schema_version": {
       "type": "string",
-      "const": "1.4.0",
-      "description": "Version of this summary contract. 1.4.0 adds a self-improvement channel: per-oracle `gaps` and a run-level `improvements` array — where the agents/config fell short and concrete suggestions to fix them, distinct from both findings and operational diagnostics."
+      "const": "1.5.0",
+      "description": "Version of this summary contract. 1.5.0 adds a per-finding `patch` object: a proposed fix produced by the RCA -> generate -> validate -> LLM-judge -> reflect/retry chain (the AIxCC patch pipeline). Patches are advisory artifacts for human review; they are never auto-applied."
     },
     "scan": {
       "type": "object",
@@ -49,6 +49,8 @@
       "properties": {
         "raw_findings": { "type": "integer", "minimum": 0 },
         "oracle_validated": { "type": "integer", "minimum": 0, "description": "Findings confirmed by a deterministic oracle (sanitizer trip / crash / failing test)." },
+        "patches_proposed": { "type": "integer", "minimum": 0, "description": "Findings with a proposed fix that passed the LLM-judge (advisory; for human review)." },
+        "patches_validated": { "type": "integer", "minimum": 0, "description": "Proposed patches whose fix was deterministically confirmed (recompile + PoV no longer triggers)." },
         "by_severity": {
           "type": "object", "additionalProperties": false,
           "properties": {
@@ -116,7 +118,7 @@
         "properties": {
           "target": {
             "type": "string",
-            "enum": ["prescreener", "vuln_triager", "memory_safety_auditor", "secret_validator", "semantic_analyzer", "pov_validator", "symbolic_validator", "scanners", "config", "build", "panel"],
+            "enum": ["prescreener", "vuln_triager", "memory_safety_auditor", "secret_validator", "semantic_analyzer", "pov_validator", "symbolic_validator", "root_cause_analyzer", "patch_generator", "patch_validator", "scanners", "config", "build", "panel", "patching"],
             "description": "Which agent / component the suggestion is about."
           },
           "gap": { "type": "string", "description": "The observed shortfall." },
@@ -268,6 +270,57 @@
                   "gap": { "type": "string" },
                   "suggestion": { "type": "string" }
                 }
+              }
+            }
+          }
+        },
+        "patch": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "description": "Proposed fix from the RCA -> generate -> validate -> LLM-judge -> reflect chain. Advisory only — written to reports/patches/<id>.diff for human review, never auto-applied.",
+          "properties": {
+            "status": {
+              "type": "string",
+              "enum": ["validated", "proposed", "rejected", "not_attempted"],
+              "description": "validated = deterministically confirmed (recompiles + PoV no longer triggers); proposed = LLM-judge accepted but not deterministically re-validated; rejected = judged superficial/incorrect or it modified non-source files; not_attempted = patching off / finding ineligible."
+            },
+            "root_cause": { "type": ["string", "null"], "description": "The underlying defect (from the RCA agent), distinct from the crash symptom." },
+            "fault_location": {
+              "type": ["object", "null"], "additionalProperties": false,
+              "properties": { "file": { "type": ["string", "null"] }, "line": { "type": ["integer", "null"] }, "function": { "type": ["string", "null"] } }
+            },
+            "strategy": { "type": ["string", "null"], "description": "How the fix addresses the root cause (e.g. bound the copy, validate input, fix ownership)." },
+            "diff": { "type": ["string", "null"], "description": "Unified diff of the proposed fix." },
+            "diff_path": { "type": ["string", "null"] },
+            "validation": {
+              "type": ["object", "null"], "additionalProperties": false,
+              "description": "Deterministic re-validation. LLM proposes, the build/PoV disposes — same philosophy as the detection oracle.",
+              "properties": {
+                "method": { "type": "string", "enum": ["recompile_pov", "tests", "static_only", "not_attempted"] },
+                "only_source_modified": { "type": ["boolean", "null"], "description": "Patch touches source files only — NOT tests/harness (anti-gaming check, per ATLANTIS)." },
+                "compiles": { "type": ["boolean", "null"] },
+                "pov_neutralized": { "type": ["boolean", "null"], "description": "The oracle's proof-of-vulnerability no longer triggers after applying the patch." },
+                "tests_pass": { "type": ["boolean", "null"], "description": "Project test suite still passes (functionality preserved)." },
+                "signal": { "type": ["string", "null"] }
+              }
+            },
+            "judge": {
+              "type": ["object", "null"], "additionalProperties": false,
+              "description": "LLM-as-Judge (used by 3 AIxCC teams): does the patch fix the ROOT CAUSE without suppressing the symptom or altering behavior?",
+              "properties": {
+                "verdict": { "type": "string", "enum": ["accept", "revise", "reject"] },
+                "addresses_root_cause": { "type": ["boolean", "null"] },
+                "preserves_behavior": { "type": ["boolean", "null"] },
+                "superficial": { "type": ["boolean", "null"], "description": "True if it merely suppresses the crash (broad try/catch), fixes only the crashing path, or removes functionality — the dominant AIxCC patch failure mode." },
+                "reasoning": { "type": ["string", "null"] }
+              }
+            },
+            "attempts": { "type": ["integer", "null"], "minimum": 0 },
+            "diagnostics": {
+              "type": ["array", "null"],
+              "items": {
+                "type": "object", "additionalProperties": false, "required": ["type", "detail"],
+                "properties": { "type": { "type": "string" }, "detail": { "type": "string" } }
               }
             }
           }

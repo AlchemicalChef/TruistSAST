@@ -96,6 +96,17 @@ def test_safe_path_rejects_traversal():
         triage._safe("../../etc/passwd")
 
 
+def test_safe_path_rejects_sibling_prefix(monkeypatch, tmp_path):
+    # A sibling dir that shares the repo-root path PREFIX (e.g. /repoX vs /repo) must NOT be allowed
+    # in — the old str.startswith check let it through; the parents-based check rejects it.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (tmp_path / "repoX").mkdir()
+    monkeypatch.setattr(triage, "REPO_ROOT", repo)
+    with pytest.raises(ValueError):
+        triage._safe("../repoX/secret")
+
+
 def test_record_diag_shape():
     triage._DIAG.clear()
     triage.record_diag("oracle", "build_failed", "cmake exploded", "id1")

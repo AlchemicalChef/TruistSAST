@@ -1,0 +1,157 @@
+# Hybrid SAST pipeline: deterministic scanners -> Claude (Bedrock) triage -> gate.
+#
+# Runs on merge requests (diff scope, fast gate) and on a schedule (full-repo deep scan).
+# Reuse across repos by publishing this file and `include:`-ing it, or copy `sast/` + `ci/`
+# into each repo. Required CI/CD variables (Settings > CI/CD > Variables):
+#   SAST_IMAGE   – your pushed ci/Dockerfile image (e.g. registry.example.com/sast-toolkit:latest)
+#   AWS_ROLE_ARN – IAM role to assume via OIDC (Bedrock InvokeModel permission)
+#   GITLAB_TOKEN – (optional) project access token so the gate can post the MR comment
+# Optional overrides: AWS_REGION, SAST_PRIMARY_MODEL, SAST_PRESCREEN_MODEL,
+#   SAST_SECOND_OPINION_MODEL, SAST_FAIL_ON, SAST_OFFLINE.
+# Note: SAST_OFFLINE disables Bedrock calls for the SAST jobs ONLY. The webassess job has its OWN
+#   switch, WEBASSESS_OFFLINE — SAST_OFFLINE does NOT disable webassess. Set WEBASSESS_OFFLINE=1 to
+#   run webassess without Bedrock (deterministic scanners/oracle only).
+
+stages: [test, scan, triage, gate, assess]
+
+variables:
+  SAST_REPO_ROOT: "$CI_PROJECT_DIR"
+  AWS_REGION: "us-east-1"
+  # Bedrock model ids live in sast/config.yml (models:); override here if needed:
+  #   SAST_PRIMARY_MODEL / SAST_PRESCREEN_MODEL / SAST_SECOND_OPINION_MODEL
+  # Verify they're enabled in your region: aws bedrock list-inference-profiles --region $AWS_REGION
+  GIT_DEPTH: "0"   # full history so diff base + gitleaks history work
+
+default:
+  image: "$SAST_IMAGE"
+
+# Decide scope once; reused by every stage via `extends`.
+.scope_rules:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      variables:
+        SAST_SCOPE: "diff"
+        SAST_BASE_SHA: "$CI_MERGE_REQUEST_DIFF_BASE_SHA"
+        SAST_HEAD_SHA: "$CI_COMMIT_SHA"
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      variables:
+        SAST_SCOPE: "full"
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      variables:
+        SAST_SCOPE: "full"
+    # Fallback: any other branch push (no MR, not the default branch). Protected branches still get a
+    # full scan so direct pushes to release/maintenance branches aren't a coverage hole; unprotected
+    # branch pushes typically arrive via an MR (handled above), so this mainly catches direct pushes.
+    - if: '$CI_COMMIT_BRANCH'
+      variables:
+        SAST_SCOPE: "full"
+
+# ---------------------------------------------------------------------------
+# Stage 0 — self-test the toolkit's own deterministic logic (hermetic: no Bedrock, no scanners).
+# Runs on every pipeline so a regression in the engine fails fast, before any scan.
+# ---------------------------------------------------------------------------
+sast:selftest:
+  stage: test
+  script:
+    - pytest sast/tests -q
+
+# Self-test the web-assessment engine too (hermetic: no target, no Bedrock).
+webassess:selftest:
+  stage: test
+  script:
+    - pytest webassess/tests -q
+
+# ---------------------------------------------------------------------------
+# Stage 1 — run the deterministic scanners and normalize to SARIF.
+# ---------------------------------------------------------------------------
+sast:scan:
+  stage: scan
+  extends: .scope_rules
+  script:
+    - python3 sast/orchestrate.py --scope "$SAST_SCOPE"
+    - python3 sast/merge_sarif.py
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - reports/
+
+# ---------------------------------------------------------------------------
+# Stage 2 — AI triage via Bedrock (sast/triage.py — direct Bedrock, no Claude Code CLI).
+# bedrock-auth.sh sets the OIDC web-identity creds; the anthropic SDK / boto3 pick them up.
+# ---------------------------------------------------------------------------
+sast:triage:
+  stage: triage
+  extends: .scope_rules
+  id_tokens:
+    GITLAB_OIDC_TOKEN:
+      # Must match the audience configured on your AWS IAM OIDC provider.
+      aud: "sts.amazonaws.com"
+  cache:
+    # Persist the content-addressed LLM response cache across pipelines (free repeat calls,
+    # free pipeline retries). Stale-safe: any prompt/code change is a cache miss.
+    key: "sast-llm-cache"
+    paths:
+      - .sast-cache/
+  script:
+    - mkdir -p reports                # ensure the dir exists so `tee reports/...log` can't fail
+    - source ci/bedrock-auth.sh
+    - python3 sast/triage.py 2>&1 | tee reports/triage.log
+    - test -f reports/sast-summary.json   # fail the job if triage produced no report
+  artifacts:
+    when: always
+    expire_in: 1 month
+    paths:
+      - reports/
+
+# ---------------------------------------------------------------------------
+# Stage 3 — enforce the gate (and post the MR comment).
+# ---------------------------------------------------------------------------
+sast:gate:
+  stage: gate
+  extends: .scope_rules
+  variables:
+    SAST_FAIL_ON: "high"
+  script:
+    - python3 sast/gate.py   # exits non-zero (blocks the pipeline) on confirmed high/critical
+  artifacts:
+    when: always
+    expire_in: 1 month
+    paths:
+      - reports/sast-summary.json
+      - reports/sast-report.sarif
+      - reports/sast-report.md
+
+# ---------------------------------------------------------------------------
+# Stage 4 — Web application assessment (DAST scanners + LLM hunters + read-only exploit oracle).
+# DYNAMIC: it sends live HTTP at a running app. Runs ONLY on a schedule or manually — never per-MR.
+# Refuses to start unless webassess/scope.yml is authorized with an in-scope target (or the protected
+# vars WEBASSESS_AUTHORIZED=1 + WEBASSESS_TARGET are set). safe_mode (read-only) is the default.
+# ---------------------------------------------------------------------------
+webassess:assess:
+  stage: assess
+  id_tokens:
+    GITLAB_OIDC_TOKEN:
+      aud: "sts.amazonaws.com"
+  cache:
+    key: "sast-llm-cache"
+    paths:
+      - .sast-cache/
+  variables:
+    SAST_REPO_ROOT: "$CI_PROJECT_DIR"
+    # Set WEBASSESS_TARGET (staging URL) + WEBASSESS_AUTHORIZED=1 as protected CI variables, or
+    # commit an authorized webassess/scope.yml. Without authorization the job refuses to run.
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'      # scheduled deep assessment
+    - when: manual                                  # otherwise opt-in, on demand
+      allow_failure: false
+  script:
+    - mkdir -p reports                # ensure the dir exists so `tee reports/...log` can't fail
+    - source ci/bedrock-auth.sh
+    - python3 webassess/assess.py 2>&1 | tee reports/webassess.log   # exits non-zero on confirmed high/critical
+  artifacts:
+    when: always
+    expire_in: 1 month
+    paths:
+      - reports/webassess-summary.json
+      - reports/webassess.log

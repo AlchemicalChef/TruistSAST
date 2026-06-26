@@ -1,0 +1,23 @@
+# SAST runtime artifacts — never commit scan output
+/reports/
+*.sarif
+!sast/schema/*.json
+
+# scanner + LLM caches
+.semgrep/
+.trivycache/
+.scannerwork/
+.sast-cache/
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# aws / secrets — defense in depth, should never be here anyway
+.aws/
+*.pem
+.env
+.env.*
+.pytest_cache/
